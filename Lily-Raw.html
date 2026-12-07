@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lilium</title>
+<style>
+  html,body{margin:0;height:100%;background:#050308;overflow:hidden;font-family:ui-sans-serif,system-ui,sans-serif}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+  canvas:active{cursor:grabbing}
+  .msg{position:fixed;left:50%;transform:translateX(-50%);color:#e3bfcd;font-size:12px;letter-spacing:.2em;text-transform:uppercase;pointer-events:none;text-shadow:0 0 12px #000;transition:opacity 1.2s}
+  #load{top:50%;opacity:.7}
+  #hint{bottom:22px;opacity:0}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="msg" id="load">growing…</div>
+<div class="msg" id="hint">drag to look around · double-click to replay</div>
+<script>
+'use strict';
+const TAU = Math.PI * 2;
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl', { antialias: false, alpha: false, powerPreference: 'high-performance' });
+if (!gl) { document.body.innerHTML = '<p style="color:#fff;padding:2em">WebGL is not available.</p>'; throw new Error('no webgl'); }
+const Q = Math.max(0.2, Math.min(2, +(new URLSearchParams(location.search).get('q') || 1)));
+const DENSITY = 80000 * Q;
+const dens = area => Math.max(200, Math.round(area * DENSITY));
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, t) => a + (b - a) * t;
+const sstep = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const mulv = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const vlen = a => Math.hypot(a[0], a[1], a[2]);
+const nrm = a => { const l = vlen(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const tint = (c, s) => [c[0] * s, c[1] * s, c[2] * s];
+const bez = (a, b, c, d, t) => { const m = 1 - t; return m * m * m * a + 3 * m * m * t * b + 3 * m * t * t * c + t * t * t * d; };
+const bezV = (p, t) => [0, 1, 2].map(i => bez(p[0][i], p[1][i], p[2][i], p[3][i], t));
+let _s = 0x1f2e3d4c;
+function rng() { _s = (_s + 0x6D2B79F5) | 0; let t = Math.imul(_s ^ (_s >>> 15), 1 | _s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }
+const rr = (a, b) => a + (b - a) * rng();
+const gauss = () => Math.sqrt(-2 * Math.log(rng() + 1e-9)) * Math.cos(TAU * rng());
+function hash2(x, y) { let h = Math.imul(x | 0, 374761393) ^ Math.imul(y | 0, 668265263); h = Math.imul(h ^ (h >>> 13), 1274126177); h ^= h >>> 16; return (h >>> 0) / 4294967296; }
+function vnoise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash2(xi, yi), b = hash2(xi + 1, yi), c = hash2(xi, yi + 1), d = hash2(xi + 1, yi + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+class Cloud {
+  constructor() { this.a = new Float32Array(1 << 20); this.n = 0; }
+  add(p, n, cf, cb, seed, kind, flut, ao) {
+    if ((this.n + 1) * 16 > this.a.length) { const b = new Float32Array(this.a.length * 2); b.set(this.a); this.a = b; }
+    const o = this.n++ * 16, a = this.a;
+    a[o] = p[0]; a[o + 1] = p[1]; a[o + 2] = p[2];
+    a[o + 3] = n[0]; a[o + 4] = n[1]; a[o + 5] = n[2];
+    a[o + 6] = cf[0]; a[o + 7] = cf[1]; a[o + 8] = cf[2];
+    a[o + 9] = cb[0]; a[o + 10] = cb[1]; a[o + 11] = cb[2];
+    a[o + 12] = seed; a[o + 13] = kind; a[o + 14] = flut; a[o + 15] = ao;
+  }
+}
+function makeFrame(o, axis, xHint) {
+  const Z = nrm(axis);
+  let X = xHint ? sub(xHint, mulv(Z, dot(xHint, Z))) : cross([0, 1, 0], Z);
+  if (vlen(X) < 1e-3) X = cross([1, 0, 0], Z);
+  X = nrm(X);
+  const Y = cross(Z, X);
+  return {
+    pt: p => [o[0] + X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2], o[1] + X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2], o[2] + X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]],
+    dir: p => [X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2], X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2], X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]],
+  };
+}
+function makeSheet(o) {
+  const N = 200, R = new Float32Array(N + 1), Zs = new Float32Array(N + 1), Th = new Float32Array(N + 1);
+  let r = o.r0 || 0, z = 0;
+  for (let i = 0; i <= N; i++) {
+    const th = o.th(i / N);
+    R[i] = r; Zs[i] = z; Th[i] = th;
+    r += Math.sin(th) * o.L / N; z += Math.cos(th) * o.L / N;
+  }
+  let mx = 1e-6; for (let i = 0; i <= 200; i++) mx = Math.max(mx, o.shape(i / 200));
+  const shape = u => clamp(o.shape(clamp(u)) / mx);
+  const half = u => o.halfW * shape(u);
+  const ca = Math.cos(o.az), sa = Math.sin(o.az);
+  const n1 = o.n1 || 0, n2 = o.n2 || 0;
+  function spine(u) {
+    const f = clamp(u) * N, i = Math.min(N - 1, f | 0), t = f - i;
+    return [lerp(R[i], R[i + 1], t), lerp(Zs[i], Zs[i + 1], t), lerp(Th[i], Th[i + 1], t)];
+  }
+  function pos(u, v) {
+    const [r0, z0, th] = spine(u), w = half(u);
+    const nr = -Math.cos(th), nz = Math.sin(th);
+    let h = w * o.cup(u) * v * v - o.rib * w * Math.exp(-v * v / 0.012);
+    if (o.ruf) {
+      const e = sstep(0.25, 0.95, Math.abs(v)) * sstep(0.1, 0.5, u);
+      h += o.ruf * o.L * e * ((vnoise(u * o.rf + n1, v * 1.7 + n2) * 2 - 1) + 0.45 * (vnoise(u * o.rf * 2.3 + n2, v * 3.1 + n1) * 2 - 1));
+    }
+    const s = v * w, tw = o.tw * u, ct = Math.cos(tw), st = Math.sin(tw);
+    const s2 = s * ct - h * st + o.bend * u * u * o.L, h2 = s * st + h * ct;
+    const rad = r0 + nr * h2;
+    return [ca * rad - sa * s2, sa * rad + ca * s2, z0 + nz * h2];
+  }
+  const innerN = u => { const th = spine(u)[2], nr = -Math.cos(th); return [nr * ca, nr * sa, Math.sin(th)]; };
+  return { pos, innerN, shape, half };
+}
+function normalAt(S, u, v) {
+  const du = 0.004, dv = 0.01;
+  const a = S.pos(Math.max(0, u - du), v), b = S.pos(Math.min(1, u + du), v);
+  const c = S.pos(u, Math.max(-1, v - dv)), d = S.pos(u, Math.min(1, v + dv));
+  let n = nrm(cross(sub(b, a), sub(d, c)));
+  if (dot(n, S.innerN(u)) < 0) n = mulv(n, -1);
+  return n;
+}
+function scatterSheet(cl, fr, S, o, count, shade) {
+  let made = 0, tries = 0;
+  const max = count * 60;
+  while (made < count && tries++ < max) {
+    const u = rng(), v = rng() * 2 - 1;
+    if (rng() > S.shape(u)) continue;
+    const P = S.pos(u, v), n = normalAt(S, u, v);
+    const s = shade(u, v, u * o.L, v * S.half(u));
+    cl.add(fr.pt(s.lift ? add(P, mulv(n, s.lift)) : P), fr.dir(n), s.cf, s.cb, rng(), s.kind, s.flut, s.ao);
+    made++;
+  }
+}
+function tubePts(cl, curve, rad, count, color, kind, flut) {
+  for (let i = 0; i < count; i++) {
+    const t = rng(), p = curve(t);
+    const T = nrm(sub(curve(Math.min(1, t + 0.01)), curve(Math.max(0, t - 0.01))));
+    const tmp = Math.abs(T[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+    const B1 = nrm(cross(T, tmp)), B2 = cross(T, B1), th = rng() * TAU;
+    const n = add(mulv(B1, Math.cos(th)), mulv(B2, Math.sin(th)));
+    const c = color(t, th);
+    cl.add(add(p, mulv(n, rad(t))), n, c, c, rng(), kind, flut, 1);
+  }
+}
+const curveLen = c => { let l = 0, p = c(0); for (let i = 1; i <= 24; i++) { const q = c(i / 24); l += vlen(sub(q, p)); p = q; } return l; };
+const MAG = [0.78, 0.03, 0.30], ROSE = [0.96, 0.36, 0.58], DEEPM = [0.52, 0.0, 0.2];
+const THROAT = [0.80, 0.82, 0.25], CREAM = [0.98, 0.92, 0.60], WHITE = [1.0, 0.93, 0.95];
+const FADEA = [0.90, 0.78, 0.50], FADEB = [0.78, 0.50, 0.46];
+const SPOT = [0.28, 0.0, 0.09], BPINK = [0.86, 0.52, 0.64], BGREEN = [0.66, 0.74, 0.38];
+function spot(x, y, cell, s) {
+  const gx = Math.floor(x / cell), gy = Math.floor(y / cell);
+  let best = 0;
+  for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+    const cx = gx + i, cy = gy + j;
+    if (hash2(cx + s, cy - s) > 0.64) continue;
+    const px = (cx + 0.2 + 0.6 * hash2(cx * 3 + s, cy + 11)) * cell;
+    const py = (cy + 0.2 + 0.6 * hash2(cx + 17, cy * 5 + s)) * cell;
+    const rad = cell * (0.2 + 0.26 * hash2(cx + s * 2, cy * 7 + 3));
+    const dx = (x - px) / rad, dy = (y - py) / (rad * 1.35);
+    best = Math.max(best, sstep(1.0, 0.35, dx * dx + dy * dy));
+  }
+  return best;
+}
+function addFuzz(cl, fr, S, o, count, fade) {
+  for (let i = 0; i < count; i++) {
+    const u = 0.04 + rng() * 0.92, side = rng() < 0.5 ? -1 : 1, v = side * (0.96 + rng() * 0.05);
+    if (S.shape(u) < 0.08) continue;
+    const P = S.pos(u, v), n = normalAt(S, u, clamp(v, -1, 1));
+    const out = nrm(sub(S.pos(u, side * 1.08), S.pos(u, side * 0.92)));
+    const p = add(P, add(mulv(out, rng() * 0.010 * o.L * (rng() < 0.15 ? 2.2 : 1)), mulv(n, rr(-0.004, 0.004) * o.L)));
+    let c = tint(mix(WHITE, ROSE, 0.35 + rng() * 0.5), rr(0.75, 1.0));
+    if (fade) c = mix(c, FADEA, fade * 0.8);
+    cl.add(fr.pt(p), fr.dir(n), c, c, rng(), 0, 0.7, 1);
+  }
+}
+function addLily(cl, c, axis, L, open, fade = 0) {
+  const fr = makeFrame(c, axis), base = rng() * TAU;
+  const cupTip = lerp(0.65, -0.12, open), cupBase = lerp(0.9, 0.32, sstep(0, 0.5, open));
+  for (let ring = 0; ring < 2; ring++) for (let i = 0; i < 3; i++) {
+    const inner = ring === 1;
+    const th0 = lerp(0.30, 0.72, open) + (inner ? -0.08 : 0.05) + rr(-0.05, 0.05);
+    const th1 = lerp(-0.62, 0.62, Math.pow(open, 0.8)) + rr(-0.05, 0.05);
+    const th2 = lerp(0, 1.05, Math.pow(open, 1.5)) * rr(0.85, 1.15) + fade * 0.45;
+    const o = {
+      L: L * rr(0.94, 1.04), halfW: L * (inner ? rr(0.205, 0.23) : rr(0.15, 0.17)) * lerp(1.18, 1, sstep(0, 0.35, open)) * (1 - 0.12 * fade),
+      az: base + i * TAU / 3 + (inner ? TAU / 6 : 0) + rr(-0.08, 0.08), r0: 0.02 * L,
+      th: u => th0 + th1 * u + th2 * u * u * u,
+      shape: u => Math.pow(u, 0.6) * (1 - u),
+      cup: u => lerp(cupBase, cupTip, sstep(0.25, 1, u)),
+      rib: 0.10, ruf: (inner ? 0.028 : 0.018) * (0.3 + 0.7 * open) * (1 + 1.6 * fade), rf: rr(9, 13) * (1 + fade), n1: rr(0, 100), n2: rr(0, 100),
+      tw: rr(-0.6, 0.6) * (0.4 + 0.6 * open), bend: rr(-0.08, 0.08),
+    };
+    const S = makeSheet(o), sd = (rng() * 1000) | 0, cell = 0.03 * o.L;
+    const shade = (u, v, ml, mw) => {
+      const av = Math.abs(v), nz = vnoise(u * 5 + o.n1, v * 2.5 + o.n2);
+      let col = mix(MAG, ROSE, sstep(0.35, 0.95, av));
+      col = mix(col, DEEPM, 0.4 * (1 - sstep(0, 0.35, av)) * sstep(0.12, 0.4, u) * (1 - sstep(0.55, 0.95, u)));
+      col = mix(col, THROAT, clamp((1 - sstep(0, 0.30, u)) * (1 - sstep(0.08, 0.5, av)) * 1.1));
+      col = mix(col, CREAM, 0.55 * Math.exp(-av * av / 0.02) * (1 - sstep(0.12, 0.6, u)) * sstep(0, 0.05, u));
+      col = mix(col, WHITE, sstep(0.80, 1.0, av) * 0.8);
+      col = mix(col, WHITE, sstep(0.88, 1.0, u) * 0.30);
+      if (fade > 0) col = tint(mix(col, mix(FADEA, FADEB, sstep(0.3, 1, av)), fade * 0.88), 1 - 0.12 * fade);
+      const mask = sstep(0.06, 0.2, u) * (1 - sstep(0.5, 0.85, u)) * (1 - sstep(0.6, 0.98, av));
+      const sp = mask > 0.01 ? spot(ml, mw, cell, sd) * mask : 0;
+      col = mix(col, SPOT, clamp(sp) * 0.95);
+      const vein = 0.5 + 0.5 * Math.cos(v * 13 + 1.6 * vnoise(u * 3 + o.n1, v * 2));
+      col = tint(col, 1 - (0.07 + 0.05 * sstep(0.1, 0.5, u)) * (1 - vein) * (1 - sstep(0.85, 1, av)));
+      const gr = vnoise(ml / (0.012 * o.L) + sd, mw / (0.012 * o.L));
+      col = tint(col, (0.86 + 0.28 * nz) * (0.9 + 0.2 * gr));
+      const closed = 1 - open;
+      let cb = mix(BPINK, BGREEN, clamp((1 - sstep(0, 0.45, av)) * (0.5 + 0.45 * closed) * (1 - sstep(0.2, 0.7 + 0.3 * closed, u))));
+      cb = mix(cb, [0.95, 0.45, 0.62], closed * sstep(0.55, 1, u) * 0.6);
+      cb = tint(mix(cb, WHITE, sstep(0.8, 1, av) * 0.6), 0.9 + 0.2 * nz);
+      if (fade > 0) cb = tint(mix(cb, mix(FADEA, FADEB, 0.5), fade * 0.8), 0.9);
+      return { cf: col, cb, kind: (sp > 0.6 && rng() < 0.55) ? 3 : 0, lift: sp > 0.25 ? 0.007 * o.L * sp : 0, flut: Math.pow(u, 1.5), ao: 0.45 + 0.55 * sstep(0, 0.45, u) };
+    };
+    scatterSheet(cl, fr, S, o, dens(o.L * 2 * o.halfW * 0.6), shade);
+    addFuzz(cl, fr, S, o, Math.round(o.L * 420 * Q), fade);
+  }
+  if (open > 0.35 && fade < 0.5) addStamens(cl, fr, L, open);
+}
+function addStamens(cl, fr, L, open) {
+  const base = rng() * TAU, sc = L * (0.7 + 0.3 * open), spr = 0.4 + 0.6 * open;
+  for (let i = 0; i < 7; i++) {
+    const pist = i === 6, a = pist ? rng() * TAU : base + i * TAU / 6 + rr(-0.2, 0.2);
+    const ca = Math.cos(a), sa = Math.sin(a), len = sc * (pist ? 1 : rr(0.88, 1.06));
+    const P = pist ? [[0, 0.03], [0, 0.4], [0.06, 0.72], [0.14, 0.92]] : [[0, 0.03], [0.035, 0.32], [0.14, 0.60], [0.32, 0.72]];
+    const loc = t => [ca * bez(P[0][0], P[1][0], P[2][0], P[3][0], t) * len * spr, sa * bez(P[0][0], P[1][0], P[2][0], P[3][0], t) * len * spr, bez(P[0][1], P[1][1], P[2][1], P[3][1], t) * len];
+    const c0 = pist ? [0.62, 0.74, 0.34] : [0.84, 0.90, 0.58], c1 = pist ? [0.55, 0.68, 0.28] : [0.92, 0.88, 0.45];
+    tubePts(cl, t => fr.pt(loc(t)), t => 0.0065 * L * (pist ? 1.4 : 1) * (1 - 0.2 * t), 600, t => tint(mix(c0, c1, t), rr(0.85, 1.1)), 1, 0.25);
+    const tip = loc(1), tan = nrm(sub(tip, loc(0.96)));
+    if (pist) {
+      for (let k = 0; k < 500; k++) {
+        const g = nrm([gauss(), gauss(), gauss()]), rad = 0.032 * L * (1 + 0.22 * Math.cos(3 * Math.atan2(g[1], g[0])));
+        cl.add(fr.pt(add(tip, mulv(g, rad))), fr.dir(g), tint([0.64, 0.72, 0.30], rr(0.85, 1.1)), [0.5, 0.6, 0.25], rng(), 2, 0.25, 1);
+      }
+      continue;
+    }
+    const A = nrm(add([-sa, ca, 0], mulv(tan, 0.35))), B1 = nrm(cross(A, tan)), B2 = cross(A, B1);
+    const la = 0.085 * L, lr = 0.026 * L;
+    for (let k = 0; k < 1400; k++) {
+      const g = nrm([gauss(), gauss(), gauss()]);
+      const pl = add(tip, add(mulv(A, g[0] * la), add(mulv(B1, g[1] * lr), mulv(B2, g[2] * lr))));
+      const nl = nrm(add(mulv(A, g[0] / la), add(mulv(B1, g[1] / lr), mulv(B2, g[2] / lr))));
+      const col = rng() < 0.45 ? [0.96, 0.52, 0.10] : mix([0.30, 0.06, 0.02], [0.55, 0.14, 0.03], rng());
+      cl.add(fr.pt(pl), fr.dir(nl), col, col, rng(), 2, 0.25, 1);
+    }
+    for (let k = 0; k < 160; k++) {
+      const g = [gauss(), gauss(), gauss()], pl = add(tip, mulv(g, 0.045 * L));
+      const col = mix([1.0, 0.82, 0.25], [0.95, 0.55, 0.12], rng());
+      cl.add(fr.pt(pl), fr.dir(nrm(g)), col, col, rng(), rng() < 0.3 ? 3 : 2, 0.6, 1);
+    }
+  }
+}
+function addBud(cl, baseP, axis, L, bend) {
+  const fr = makeFrame(baseP, axis), Rmax = 0.14 * L;
+  const prof = s => Rmax * Math.pow(Math.sin(Math.PI * Math.pow(clamp(s), 0.7)), 0.7) + 0.2 * Rmax * (1 - s);
+  const n = dens(TAU * Rmax * L * 0.65);
+  for (let i = 0; i < n; i++) {
+    const s = rng(), th = rng() * TAU, tw = th + s * 0.9;
+    const seam = Math.pow(Math.abs(Math.cos(3 * tw)), 0.4), rad = prof(s) * (0.9 + 0.1 * seam);
+    const dr = (prof(s + 0.01) - prof(s - 0.01)) / (0.02 * L);
+    const p = [rad * Math.cos(th) + bend * s * s * L, rad * Math.sin(th), s * L];
+    const nl = nrm([Math.cos(th), Math.sin(th), -dr]);
+    let c = mix([0.26, 0.48, 0.14], [0.55, 0.70, 0.28], sstep(0, 0.5, s));
+    c = mix(c, [0.86, 0.30, 0.50], sstep(0.45, 0.95, s) * 0.75);
+    c = tint(mix(c, [0.85, 0.9, 0.6], (1 - seam) * 0.5), rr(0.88, 1.1));
+    cl.add(fr.pt(p), fr.dir(nl), c, c, rng(), 1, 0.1 * s, 0.6 + 0.4 * s);
+  }
+}
+function addLeaf(cl, P, out, L, halfW) {
+  const axis = nrm(add(mulv(out, 0.55), [0, 1, 0])), fr = makeFrame(P, axis, out);
+  const o = {
+    L, halfW, az: 0, r0: 0, th: u => 0.25 + 0.5 * u + 1.0 * u * u,
+    shape: u => Math.pow(u, 0.45) * Math.pow(1 - u, 0.95),
+    cup: () => 0.45, rib: 0.2, ruf: 0.006, rf: 5, n1: rr(0, 100), n2: rr(0, 100), tw: rr(-0.3, 0.3), bend: rr(-0.1, 0.1),
+  };
+  const S = makeSheet(o);
+  const shade = (u, v) => {
+    const av = Math.abs(v), nz = vnoise(u * 4 + o.n1, v * 2 + o.n2);
+    const vein = 1 - sstep(0, 0.09, Math.abs(Math.sin(v * Math.PI * 6)));
+    let c = mix([0.07, 0.22, 0.06], [0.20, 0.45, 0.13], clamp(u * 0.6 + nz * 0.4));
+    c = mix(c, [0.35, 0.58, 0.22], clamp(vein * 0.4 + (1 - sstep(0, 0.06, av)) * 0.5));
+    const cb = mix([0.30, 0.46, 0.22], [0.42, 0.58, 0.32], nz);
+    return { cf: tint(c, rr(0.9, 1.1)), cb, kind: 1, flut: u * 0.5, ao: 0.7 + 0.3 * u };
+  };
+  scatterSheet(cl, fr, S, o, dens(L * 2 * halfW * 0.55), shade);
+}
+function organic(P, wob) {
+  const ph = [rr(0, TAU), rr(0, TAU), rr(0, TAU), rr(0, TAU)];
+  return t => {
+    const p = bezV(P, t), e = Math.sin(Math.PI * t) * wob;
+    return [
+      p[0] + e * (0.6 * Math.sin(t * 5.1 + ph[0]) + 0.25 * Math.sin(t * 9.3 + ph[1])),
+      p[1] + e * 0.25 * Math.sin(t * 4.3 + ph[2]),
+      p[2] + e * (0.6 * Math.sin(t * 4.7 + ph[3]) + 0.25 * Math.sin(t * 8.9 + ph[0])),
+    ];
+  };
+}
+function addTube(cl, curve, r0, r1) {
+  const len = curveLen(curve), bump = rr(0, TAU);
+  const rad = t => lerp(r0, r1, t) * (1 + 0.07 * Math.sin(t * len * 9 + bump));
+  tubePts(cl, curve, rad, dens(TAU * (r0 + r1) / 2 * len * 0.8),
+    (t, th) => {
+      const bl = sstep(0.6, 0.78, vnoise(t * len * 2.2 + bump, th * 0.9 + 3));
+      let c = mix([0.15, 0.35, 0.10], [0.34, 0.52, 0.20], clamp(0.3 * t + 0.55 * vnoise(t * len * 4, th * 1.5)));
+      c = mix(c, [0.40, 0.16, 0.16], bl * 0.55);
+      return tint(c, 0.82 + 0.28 * Math.cos(th - 0.8));
+    }, 1, 0.12);
+}
+function addBranch(cl, from, to, axis, r0, r1) {
+  const a = nrm(axis), d = sub(to, from), rise = clamp(d[1] * 0.45, 0.3, 1.6);
+  const P = [from, add(from, [d[0] * 0.08, rise, d[2] * 0.08]), sub(to, mulv(a, 0.55)), to];
+  addTube(cl, organic(P, 0.05), r0, r1);
+}
+function buildScene() {
+  const cl = new Cloud();
+  const ROOT = [0.08, -3.4, 0.0];
+  const ms = organic([ROOT, [-0.4, -2.2, 0.2], [0.35, -0.8, -0.2], [0.30, 0.95, -0.20]], 0.10);
+  addTube(cl, ms, 0.026, 0.016);
+  const leaves = [
+    [0.44, [-1.0, 0.0, 0.3], 1.9], [0.47, [1.0, 0.0, 0.2], 1.8],
+    [0.52, [1.0, 0.0, 0.2], 1.45], [0.58, [-1.0, 0.0, -0.2], 1.35], [0.66, [0.6, 0.0, -0.8], 1.25],
+    [0.74, [-0.6, 0.0, -0.8], 1.15], [0.82, [1.0, 0.0, -0.5], 0.95], [0.88, [-1.0, 0.0, -0.3], 0.85],
+  ];
+  for (const [t, out, L] of leaves) addLeaf(cl, ms(t), nrm(out), L, rr(0.058, 0.072));
+  const flowers = [
+    { c: [0.42, 0.00, 0.45], a: [0.35, 0.12, 0.93], L: 1.30, open: 0.95, tj: 0.16 },
+    { c: [-0.55, 0.85, 0.20], a: [-0.55, 0.40, 0.73], L: 1.20, open: 0.90, tj: 0.26 },
+    { c: [-0.60, -0.75, 0.35], a: [-0.30, -0.05, 0.95], L: 1.10, open: 0.44, tj: 0.10 },
+    { c: [0.30, 1.00, -0.20], a: [0.20, 0.95, 0.20], L: 0.95, open: 0.04, own: true },
+    { c: [0.80, -1.00, 0.65], a: [0.25, -0.90, 0.30], L: 0.95, open: 0.75, fade: 1, tj: 0.20 },
+  ];
+  for (const f of flowers) {
+    if (!f.own) addBranch(cl, ms(f.tj), f.c, f.a, 0.016, 0.012);
+    addLily(cl, f.c, f.a, f.L, f.open, f.fade || 0);
+  }
+  const buds = [
+    { b: [-1.15, 0.15, -0.25], a: [-0.80, 0.60, 0.00], L: 0.62, tj: 0.30, bend: -0.10 },
+    { b: [1.10, 0.75, -0.30], a: [0.80, 0.50, 0.00], L: 0.58, tj: 0.34, bend: 0.12 },
+    { b: [1.00, 1.30, -0.30], a: [0.45, 0.85, 0.00], L: 0.72, tj: 0.38, bend: 0.10 },
+  ];
+  for (const b of buds) {
+    addBranch(cl, ms(b.tj), b.b, b.a, 0.013, 0.010);
+    addBud(cl, b.b, b.a, b.L, b.bend);
+  }
+  return cl;
+}
+const VS = `
+attribute vec3 aPos; attribute vec3 aNrm; attribute vec3 aCf; attribute vec3 aCb; attribute vec4 aM;
+uniform mat4 uView, uProj; uniform vec3 uCam; uniform float uT, uPx, uIntro;
+varying vec3 vCol;
+float h11(float n){ return fract(sin(n*127.1+3.7)*43758.5453); }
+void main(){
+  float seed=aM.x, kind=aM.y, flut=aM.z, ao=aM.w;
+  vec3 n=normalize(aNrm+vec3(0.0,0.0,1e-4));
+  vec3 p=aPos;
+  float hgt=clamp((aPos.y+2.8)/5.0,0.0,1.0), sw=hgt*hgt;
+  p.x+=sw*(0.060*sin(uT*0.70+aPos.y*0.9)+0.020*sin(uT*1.9+aPos.x*2.0+aPos.z));
+  p.z+=sw*0.045*sin(uT*0.55+aPos.y*0.7+1.3);
+  float fl=sin(uT*1.15+aPos.x*2.3+aPos.y*1.7+aPos.z*1.1)+0.6*sin(uT*2.1-aPos.x*3.1+aPos.y*2.7);
+  p+=n*flut*0.028*fl;
+  p+=0.0016*vec3(sin(uT*2.3+seed*90.0),cos(uT*2.9+seed*70.0),sin(uT*1.7+seed*50.0));
+  float k=clamp(uIntro*2.05-seed*0.7-hgt*0.35,0.0,1.0);
+  float e=1.0-pow(1.0-k,3.0);
+  vec3 sc=vec3(h11(seed*13.1),h11(seed*7.7),h11(seed*3.3))-0.5;
+  p=mix(p+sc*7.0,p,e);
+  vec3 V=normalize(uCam-p);
+  float fc=dot(n,V);
+  vec3 base=fc>=0.0?aCf:aCb;
+  vec3 N=fc>=0.0?n:-n;
+  vec3 L1=normalize(vec3(-0.45,0.65,0.62));
+  vec3 L2=normalize(vec3(0.70,0.15,-0.55));
+  float d1=dot(N,L1);
+  float wrap=clamp((d1+0.35)/1.35,0.0,1.0);
+  vec3 col=base*(vec3(0.20,0.15,0.22)*(0.55+0.45*N.y)*ao + vec3(1.0,0.93,0.86)*wrap*mix(1.0,ao,0.7));
+  col+=base*vec3(1.0,0.45,0.5)*max(0.0,-d1)*0.45*(kind<0.5?1.0:0.2);
+  col+=base*vec3(0.55,0.30,0.60)*max(dot(N,L2),0.0)*0.35;
+  col+=vec3(1.0,0.55,0.70)*pow(1.0-abs(fc),3.0)*0.22*(kind<1.5?1.0:0.4);
+  vec3 H=normalize(L1+V);
+  float spec=pow(max(dot(N,H),0.0),kind>1.5?36.0:90.0);
+  float amt=kind<0.5?0.06:kind<1.5?0.30:kind<2.5?0.80:1.1*(0.5+0.5*sin(uT*3.0+seed*50.0));
+  col+=vec3(1.0,0.95,0.9)*spec*amt;
+  col=col/(1.0+0.18*col);
+  col=pow(col,vec3(0.9));
+  col*=mix(1.06,0.70,smoothstep(5.4,8.2,length(uCam-p)));
+  vCol=col;
+  vec4 vp=uView*vec4(p,1.0);
+  float sz=(kind>2.5?0.75:kind>1.5?0.9:1.0)*(0.85+0.3*h11(seed*5.5))*(0.35+0.65*e);
+  gl_PointSize=max(1.5,uPx*sz*0.0088/(-vp.z));
+  gl_Position=uProj*vp;
+}`;
+const FS = `
+precision mediump float; varying vec3 vCol;
+void main(){ vec2 d=gl_PointCoord*2.0-1.0; float r2=dot(d,d); if(r2>1.0) discard; gl_FragColor=vec4(vCol*(1.0-0.22*r2),1.0); }`;
+const DVS = `
+attribute vec3 aPos; attribute vec2 aS;
+uniform mat4 uView, uProj; uniform float uT, uPx, uFocus;
+varying float vA; varying vec3 vC;
+void main(){
+  vec3 p=aPos; float sd=aS.x;
+  p.y=mod(p.y+2.8+uT*(0.03+0.05*sd),5.6)-2.8;
+  p.x+=0.12*sin(uT*0.3+sd*40.0+p.y); p.z+=0.12*cos(uT*0.27+sd*31.0+p.y*1.3);
+  vec4 vp=uView*vec4(p,1.0); float depth=-vp.z, coc=abs(depth-uFocus);
+  float size=0.006+0.012*aS.y+coc*0.012;
+  gl_PointSize=clamp(uPx*size/depth,1.5,70.0);
+  vA=(0.25+0.5*aS.y)/(1.0+coc*coc*0.8)*(0.6+0.4*sin(uT*1.2+sd*50.0));
+  vC=mix(vec3(1.0,0.75,0.80),vec3(1.0,0.90,0.60),sd);
+  gl_Position=uProj*vp;
+}`;
+const DFS = `
+precision mediump float; varying float vA; varying vec3 vC;
+void main(){ float r=length(gl_PointCoord*2.0-1.0); float a=smoothstep(1.0,0.35,r)*vA; gl_FragColor=vec4(vC,a); }`;
+const BVS = `attribute vec2 aP; void main(){ gl_Position=vec4(aP,0.0,1.0); }`;
+const BFS = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform vec2 uRes; uniform float uYaw;
+float h(vec2 p){ return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453); }
+void main(){
+  vec2 uv=gl_FragCoord.xy/uRes; vec2 p=(uv-0.5)*vec2(uRes.x/uRes.y,1.0); p.x+=uYaw*0.12;
+  float r=length(p-vec2(0.0,0.08));
+  vec3 c=mix(vec3(0.20,0.05,0.12),vec3(0.015,0.008,0.025),smoothstep(0.0,0.85,r));
+  c+=vec3(0.02,0.03,0.05)*smoothstep(0.7,0.0,length(p-vec2(0.35,-0.45)));
+  c*=1.0-0.35*smoothstep(0.5,1.2,length(uv-0.5)*1.4);
+  c+=(h(gl_FragCoord.xy)-0.5)/180.0;
+  gl_FragColor=vec4(c,1.0);
+}`;
+function compile(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+function program(vs, fs) { const p = gl.createProgram(); gl.attachShader(p, compile(gl.VERTEX_SHADER, vs)); gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p)); return p; }
+const uloc = (p, names) => { const o = {}; for (const n of names) o[n] = gl.getUniformLocation(p, n); return o; };
+function bindLayout(prog, buf, stride, layout) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  for (let i = 0; i < 8; i++) gl.disableVertexAttribArray(i);
+  for (const [name, size, off] of layout) {
+    const l = gl.getAttribLocation(prog, name);
+    if (l < 0) continue;
+    gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, size, gl.FLOAT, false, stride, off);
+  }
+}
+const mmul = (a, b) => { const o = new Float32Array(16); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) { let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k]; o[c * 4 + r] = s; } return o; };
+const MT = (x, y, z) => new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1]);
+const MRX = a => { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1]); };
+const MRY = a => { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1]); };
+const persp = (fy, asp, n, f) => { const t = 1 / Math.tan(fy / 2); return new Float32Array([t / asp, 0, 0, 0, 0, t, 0, 0, 0, 0, (f + n) / (n - f), -1, 0, 0, 2 * f * n / (n - f), 0]); };
+function start() {
+  const cloud = buildScene();
+  const prog = program(VS, FS), dprog = program(DVS, DFS), bprog = program(BVS, BFS);
+  const U = uloc(prog, ['uView', 'uProj', 'uCam', 'uT', 'uPx', 'uIntro']);
+  const DU = uloc(dprog, ['uView', 'uProj', 'uT', 'uPx', 'uFocus']);
+  const BU = uloc(bprog, ['uRes', 'uYaw']);
+  const mainBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, mainBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, cloud.a.subarray(0, cloud.n * 16), gl.STATIC_DRAW);
+  const mainLayout = [['aPos', 3, 0], ['aNrm', 3, 12], ['aCf', 3, 24], ['aCb', 3, 36], ['aM', 4, 48]];
+  const DUST = 1600, dd = new Float32Array(DUST * 5);
+  for (let i = 0; i < DUST; i++) { dd.set([rr(-3, 3), rr(-2.8, 2.8), rr(-2.5, 2.5), rng(), rng()], i * 5); }
+  const dustBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, dustBuf); gl.bufferData(gl.ARRAY_BUFFER, dd, gl.STATIC_DRAW);
+  const dustLayout = [['aPos', 3, 0], ['aS', 2, 12]];
+  const bgBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bgBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const FOV = 34 * Math.PI / 180, TARGET = [0, 0.15, 0.1], YAW_MAX = 0.3, PITCH_MAX = 0.14, HOME = { yaw: 0.08, pitch: 0.06 };
+  const cam = { yaw: HOME.yaw, pitch: HOME.pitch, px: 0, py: 0, idle: 0 };
+  let W = 1, H = 1, asp = 1;
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = canvas.width = Math.max(1, Math.round(innerWidth * dpr));
+    H = canvas.height = Math.max(1, Math.round(innerHeight * dpr));
+    asp = W / H; gl.viewport(0, 0, W, H);
+  }
+  addEventListener('resize', resize); resize();
+  const pointers = new Map();
+  canvas.addEventListener('pointerdown', e => { canvas.setPointerCapture(e.pointerId); pointers.set(e.pointerId, [e.clientX, e.clientY]); cam.idle = 0; });
+  canvas.addEventListener('pointerup', e => pointers.delete(e.pointerId));
+  canvas.addEventListener('pointercancel', e => pointers.delete(e.pointerId));
+  canvas.addEventListener('pointermove', e => {
+    const p = pointers.get(e.pointerId); if (!p || pointers.size !== 1) return;
+    const dx = e.clientX - p[0], dy = e.clientY - p[1]; p[0] = e.clientX; p[1] = e.clientY; cam.idle = 0;
+    cam.px = clamp(cam.px + dx * 0.002, -1.2, 1.2);
+    cam.py = clamp(cam.py + dy * 0.0015, -1.2, 1.2);
+  });
+  let t0 = performance.now();
+  canvas.addEventListener('dblclick', () => { t0 = performance.now(); });
+  let last = performance.now(), T = 0, introShown = false;
+  const hint = document.getElementById('hint');
+  document.getElementById('load').style.opacity = 0;
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now; T += dt; cam.idle += dt;
+    if (!pointers.size && cam.idle > 1.2) {
+      const r = Math.exp(-dt * 0.5); cam.px *= r; cam.py *= r;
+    }
+    const tyaw = HOME.yaw + YAW_MAX * Math.tanh(cam.px), tpitch = HOME.pitch + PITCH_MAX * Math.tanh(cam.py);
+    const ease = 1 - Math.exp(-dt * 3.5);
+    cam.yaw += (tyaw - cam.yaw) * ease; cam.pitch += (tpitch - cam.pitch) * ease;
+    const auto = sstep(2.5, 6, cam.idle);
+    const yaw = cam.yaw + auto * 0.07 * Math.sin(T * 0.14), pitch = cam.pitch + auto * 0.015 * Math.sin(T * 0.1);
+    const fit = Math.max(1, 1.05 / asp), dist = 6.8 * fit;
+    const view = mmul(MT(0, 0, -dist), mmul(MRX(pitch), mmul(MRY(yaw), MT(-TARGET[0], -TARGET[1], -TARGET[2]))));
+    const proj = persp(FOV, asp, 0.5, 40);
+    const camPos = [TARGET[0] - dist * Math.sin(yaw) * Math.cos(pitch), TARGET[1] + dist * Math.sin(pitch), TARGET[2] + dist * Math.cos(yaw) * Math.cos(pitch)];
+    const px = H / (2 * Math.tan(FOV / 2));
+    const intro = clamp((now - t0) / 3400);
+    if (!introShown && intro > 0.8) { introShown = true; hint.style.opacity = 0.55; setTimeout(() => hint.style.opacity = 0, 7000); }
+    gl.depthMask(true); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.depthMask(false);
+    gl.useProgram(bprog); bindLayout(bprog, bgBuf, 8, [['aP', 2, 0]]);
+    gl.uniform2f(BU.uRes, W, H); gl.uniform1f(BU.uYaw, yaw);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true);
+    gl.useProgram(prog); bindLayout(prog, mainBuf, 64, mainLayout);
+    gl.uniformMatrix4fv(U.uView, false, view); gl.uniformMatrix4fv(U.uProj, false, proj);
+    gl.uniform3fv(U.uCam, camPos); gl.uniform1f(U.uT, T); gl.uniform1f(U.uPx, px); gl.uniform1f(U.uIntro, intro);
+    gl.drawArrays(gl.POINTS, 0, cloud.n);
+    gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE); gl.depthMask(false);
+    gl.useProgram(dprog); bindLayout(dprog, dustBuf, 20, dustLayout);
+    gl.uniformMatrix4fv(DU.uView, false, view); gl.uniformMatrix4fv(DU.uProj, false, proj);
+    gl.uniform1f(DU.uT, T); gl.uniform1f(DU.uPx, px); gl.uniform1f(DU.uFocus, dist);
+    gl.drawArrays(gl.POINTS, 0, DUST);
+    requestAnimationFrame(frame);
+  }
+  t0 = performance.now();
+  requestAnimationFrame(frame);
+}
+setTimeout(start, 40);
+</script>
+</body>
+</html>
