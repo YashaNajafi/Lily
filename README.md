@@ -1,7 +1,7 @@
 # Lily
 
 <p align="center">
-  <img src="Repo-Assets/Lily-Image.jpg" alt="Lilium — Procedural 3D Lily Flower" width="100%" />
+  <img src="Repo-Assets/Lily-Image .jpg" alt="Lilium — Procedural 3D Lily Flower" width="100%" />
 </p>
 
 <p align="center">
