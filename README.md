@@ -1,7 +1,7 @@
 # Lily
 
 <p align="center">
-  <img src="Repo-Assets/Lily-Image .jpg" alt="Lilium — Procedural 3D Lily Flower" width="100%" />
+  <img src="Repo-Assets/Lily-Image .jpg" alt="Lily — Procedural 3D Lily Flower" width="100%" />
 </p>
 
 <p align="center">
@@ -14,7 +14,7 @@
 
 ## Overview
 
-**Lilium** is an experimental 3D graphics project that explores the intersection of mathematics and creative programming.
+**Lily** is an experimental 3D graphics project that explores the intersection of mathematics and creative programming.
 
 Rather than relying on pre-made 3D models or external rendering engines, the flower is generated procedurally using JavaScript, mathematical functions, and custom WebGL rendering techniques.
 
@@ -47,12 +47,12 @@ No external 3D modeling software or rendering engine is required.
 
 ## Getting Started
 
-Lilium is a self-contained web project and does not require a build system or package installation.
+Lily is a self-contained web project and does not require a build system or package installation.
 
 1. Clone the repository:
 
    ```bash
-   git clone https://github.com/YashaNajafi/Lilium.git
+   git clone https://github.com/YashaNajafi/Lily.git
    ```
 
 2. Open the main HTML file in a modern browser.
@@ -68,7 +68,7 @@ For the best experience, use a browser with WebGL support and hardware accelerat
 
 ## Project Philosophy
 
-Lilium is a small exploration of how mathematics can become something expressive.
+Lily is a small exploration of how mathematics can become something expressive.
 
 It is a reminder that code does not always have to solve a problem, automate a process, or produce a conventional application. Sometimes, it can simply create something meaningful.
 
